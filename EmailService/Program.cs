@@ -1,6 +1,8 @@
 ﻿using EmailService.Models;
 using System.Net.Mail;
 using System.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using sibAPI = sib_api_v3_sdk.Api;
 using sibClient = sib_api_v3_sdk.Client;
 using sibModel = sib_api_v3_sdk.Model;
@@ -10,260 +12,232 @@ namespace EmailService
 {
     internal class Program
     {
+        private static ILogger logger = NullLogger.Instance;
+
         static async Task Main(string[] args)
         {
+            using var loggerFactory = LoggerFactory.Create(builder =>
+                builder.AddSimpleConsole(options =>
+                {
+                    options.TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z' ";
+                    options.SingleLine = true;
+                }));
+            logger = loggerFactory.CreateLogger<Program>();
+
             try
             {
-                using (EmailServiceContext entity = new EmailServiceContext())
+                using var cancellation = new CancellationTokenSource();
+                ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
                 {
-                    while (true)
-                    {
-                        if (entity.VwMessageQueues.Count() > 0)
-                        {
-                            await EmailRun();
-                        }
-                        await Task.Delay(2000);
-                    }
+                    eventArgs.Cancel = true;
+                    cancellation.Cancel();
+                };
+                Console.CancelKeyPress += cancelHandler;
 
+                using var consumer = new SolaceMessageConsumer(
+                    SolaceOptions.FromConfiguration(),
+                    ProcessMessage,
+                    exception => SendAlertEmail(exception).GetAwaiter().GetResult(),
+                    loggerFactory.CreateLogger<SolaceMessageConsumer>());
+                try
+                {
+                    await consumer.StartAsync(cancellation.Token);
+                    await Task.Delay(Timeout.Infinite, cancellation.Token);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                }
+                finally
+                {
+                    Console.CancelKeyPress -= cancelHandler;
                 }
             }
             catch (Exception e)
             {
-                Console.WriteLine(e);
+                logger.LogError(e, "Email service stopped unexpectedly.");
                 await SendAlertEmail(e);
             }
         }
 
-        static async Task EmailRun()
+        private static void ProcessMessage(QueuedEmailMessage message)
         {
-            try
+            sendMessagesInEmails(
+                message.UserName ?? "",
+                message.CcEmail ?? "",
+                message.BccEmail ?? "",
+                message.Title ?? "",
+                message.BodyHtml ?? "",
+                string.IsNullOrEmpty(message.CreatedName) ? null : message.CreatedName,
+                string.IsNullOrEmpty(message.CreatedEmail) ? null : message.CreatedEmail,
+                message.IsSecure == true,
+                message.IsImportantTag == true,
+                message.IdempotencyKey);
+        }
+
+        private static void sendMessagesInEmails(string to, string cc, string bcc, string Title, string BodyHtml, string? fromname, string? fromemail, bool IsSecure = false, bool IsImporantTag = false, string? idempotencyKey = null)
+        {
+            if (!IsSecure)
             {
-                using (EmailServiceContext entity = new EmailServiceContext())
+                sibModel.SendSmtpEmail mail = new sibModel.SendSmtpEmail();
+                mail.Subject = Title;
+                mail.HtmlContent = BodyHtml;
+
+                if (!String.IsNullOrEmpty(to))
                 {
-                    var messageQueue = entity.VwMessageQueues.ToList();
+                    List<sibModel.SendSmtpEmailTo> recipients = new List<sibModel.SendSmtpEmailTo>();
 
-                    var emailsDictionary = messageQueue.GroupBy(e => e.IncomingMessageId).ToDictionary(e => e.Key, e => e.ToList());
+                    string[] emails = to.Split(',');
 
-                    foreach (var dictItem in emailsDictionary)
+                    foreach (var email in emails)
                     {
-                        var incomingMessageId = dictItem.Key;
-                        var messages = dictItem.Value;
-                        var sampleMessage = messages[0];
-                        bool IsSecure = false;
-                        bool IsImportantTag = false;
-                        if (sampleMessage.IsSecure == true)
-                        {
-                            IsSecure = true;
-                        }
-                        if (sampleMessage.IsImportantTag == true)
-                        {
-                            IsImportantTag = true;
-                        }
-                        var toRecepients = String.Join(",", messages.Where(m => (m.IsBcc == false || m.IsBcc is null) && (m.IsCc == false || m.IsCc is null)).Select(m => m.RecepientEmail));
-                        var ccRecepients = String.Join(",", messages.Where(m => m.IsCc == true).Select(m => m.RecepientEmail));
-                        var bccRecepients = String.Join(",", messages.Where(m => m.IsBcc == true).Select(m => m.RecepientEmail));
-
-                        var fromname = entity.IncomingMessageTexts.Where(x => x.Uid == incomingMessageId).Select(x => x.CreatedName).FirstOrDefault();
-                        fromname = string.IsNullOrEmpty(fromname) ? null : fromname;
-
-                        var fromemail = entity.IncomingMessageTexts.Where(x => x.Uid == incomingMessageId).Select(x => x.CreatedEmail).FirstOrDefault();
-
-                        await sendMessagesInEmails(toRecepients, ccRecepients, bccRecepients, sampleMessage.Title ?? "", sampleMessage.BodyHtml ?? "", fromname, fromemail, IsSecure, IsImportantTag);
-
-                        var messageRecepient1 = entity.IncomingMessageRecepients.Where(e => e.IncomingMessageId == sampleMessage.IncomingMessageId && e.IsProcessed != true).ToList();
-                       
-                        foreach (var messageRecepient in messageRecepient1)
-                        {
-                            messageRecepient.IsEmailSent = true;
-                            messageRecepient.EmailSentDateTime = DateTime.UtcNow;
-                            messageRecepient.IsProcessed = true;
-                        }
-                       
-                        entity.SaveChanges();
+                        recipients.Add(new sibModel.SendSmtpEmailTo(email));
                     }
-
+                    mail.To = recipients;
                 }
-            } catch (Exception e)
-            {
-                await SendAlertEmail(e);
-            }
-        }
 
-        private static async Task sendMessagesInEmails(string to, string cc, string bcc, string Title, string BodyHtml, string fromname, string fromemail, bool IsSecure = false, bool IsImporantTag = false)
-        {
-            try
-            {
-                if (!IsSecure)
+                if (!String.IsNullOrEmpty(cc))
                 {
-                    sibModel.SendSmtpEmail mail = new sibModel.SendSmtpEmail();
-                    mail.Subject = Title;
-                    mail.HtmlContent = BodyHtml;
+                    List<sibModel.SendSmtpEmailCc> recipients = new List<sibModel.SendSmtpEmailCc>();
 
-                    if (!String.IsNullOrEmpty(to)) {
-                        List<sibModel.SendSmtpEmailTo> recipients = new List<sibModel.SendSmtpEmailTo>();
+                    string[] emails = cc.Split(',');
 
-                        string[] emails = to.Split(',');
-
-                        foreach(var email in emails)
-                        {
-                            recipients.Add(new sibModel.SendSmtpEmailTo(email));
-                        }
-                        mail.To = recipients;
-                    }
-
-                    if (!String.IsNullOrEmpty(cc))
+                    foreach (var email in emails)
                     {
-                        List<sibModel.SendSmtpEmailCc> recipients = new List<sibModel.SendSmtpEmailCc>();
-
-                        string[] emails = cc.Split(',');
-
-                        foreach (var email in emails)
-                        {
-                            recipients.Add(new sibModel.SendSmtpEmailCc(email));
-                        }
-                        mail.Cc = recipients;
+                        recipients.Add(new sibModel.SendSmtpEmailCc(email));
                     }
+                    mail.Cc = recipients;
+                }
 
-                    if (!String.IsNullOrEmpty(bcc))
+                if (!String.IsNullOrEmpty(bcc))
+                {
+                    List<sibModel.SendSmtpEmailBcc> recipients = new List<sibModel.SendSmtpEmailBcc>();
+
+                    string[] emails = bcc.Split(',');
+
+                    foreach (var email in emails)
                     {
-                        List<sibModel.SendSmtpEmailBcc> recipients = new List<sibModel.SendSmtpEmailBcc>();
-
-                        string[] emails = bcc.Split(',');
-
-                        foreach (var email in emails)
-                        {
-                            recipients.Add(new sibModel.SendSmtpEmailBcc(email));
-                        }
-                        mail.Bcc = recipients;
+                        recipients.Add(new sibModel.SendSmtpEmailBcc(email));
                     }
+                    mail.Bcc = recipients;
+                }
 
-                    if (IsImporantTag)
-                    {
-                        JObject Headers = new JObject();
-                        Headers.Add("Importance", "High");
-                        Headers.Add("X-Priority", "1");
-                        mail.Headers = Headers;
-                    }
+                if (IsImporantTag)
+                {
+                    JObject Headers = new JObject();
+                    Headers.Add("Importance", "High");
+                    Headers.Add("X-Priority", "1");
+                    mail.Headers = Headers;
+                }
 
-
-                    if (fromname != null && fromemail != null)
-                    {
-
-                        SendEmailBrevo(mail, fromname, fromemail);
-                    }
-                    else
-                    {
-                        SendEmailBrevo(mail);
-                    }
+                if (fromname != null && fromemail != null)
+                {
+                    SendEmailBrevo(mail, fromname, fromemail, idempotencyKey);
                 }
                 else
                 {
-                    MailMessage mail = new MailMessage();
+                    SendEmailBrevo(mail, idempotencyKey: idempotencyKey);
+                }
+                return;
+            }
 
-                    mail.Body = BodyHtml;
-                    if (!String.IsNullOrEmpty(to))
-                        mail.To.Add(to);
-                    if (!String.IsNullOrEmpty(cc))
-                        mail.CC.Add(cc);
-                    if (!String.IsNullOrEmpty(bcc))
-                        mail.Bcc.Add(bcc);
+            MailMessage smtpMail = new MailMessage();
+            smtpMail.Body = BodyHtml;
+            if (!String.IsNullOrEmpty(to))
+                smtpMail.To.Add(to);
+            if (!String.IsNullOrEmpty(cc))
+                smtpMail.CC.Add(cc);
+            if (!String.IsNullOrEmpty(bcc))
+                smtpMail.Bcc.Add(bcc);
 
-                    mail.Subject = string.IsNullOrWhiteSpace(Title) ? "Test" : Title;
-                    mail.IsBodyHtml = true;
+            smtpMail.Subject = string.IsNullOrWhiteSpace(Title) ? "Test" : Title;
+            smtpMail.IsBodyHtml = true;
 
-                    if (IsImporantTag)
+            if (IsImporantTag)
+            {
+                smtpMail.Headers.Add("Importance", "High");
+                smtpMail.Headers.Add("X-Priority", "1");
+            }
+
+            if (fromname != null && fromemail != null)
+            {
+                SendEmailSmtpClient(smtpMail, fromname, fromemail, idempotencyKey);
+            }
+            else
+            {
+                SendEmailSmtpClient(smtpMail, idempotencyKey: idempotencyKey);
+            }
+        }
+
+        private static void SendEmailSmtpClient(MailMessage mailMessage, string fromname = "Email Service", string fromemail = "server@romitsagu.com", string? idempotencyKey = null)
+        {
+            EmailServiceContext entity = new EmailServiceContext();
+
+            mailMessage.From = new MailAddress(fromemail, fromname);
+            mailMessage.Sender = new MailAddress(fromemail, fromname);
+
+            SmtpClient client = new SmtpClient();
+            client.UseDefaultCredentials = false;
+            client.Credentials = new System.Net.NetworkCredential(fromemail, entity.Credentials.Where(c => c.UserName == fromemail).Select(c => c.Password).FirstOrDefault());
+            client.Port = 587;
+            var smtpHost = AppConfiguration.GetSetting("smtpEmailHost", "SMTP_EMAIL_HOST");
+            client.Host = string.IsNullOrWhiteSpace(smtpHost) ? "192.168.15.201" : smtpHost;
+            client.DeliveryMethod = SmtpDeliveryMethod.Network;
+            client.EnableSsl = true;
+            client.Timeout = 10000;
+
+            client.Send(mailMessage);
+            if (string.IsNullOrWhiteSpace(idempotencyKey))
+            {
+                logger.LogInformation("Secure email sent through SMTP without a Brevo idempotency key.");
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Secure email sent through SMTP; Brevo idempotency key {IdempotencyKey} was not applied.",
+                    idempotencyKey);
+            }
+        }
+
+        private static readonly object BrevoConfigurationLock = new();
+
+        private static void SendEmailBrevo(sibModel.SendSmtpEmail mail, string fromname = "Email Service", string fromemail = "server@romitsagu.com", string? idempotencyKey = null)
+        {
+            lock (BrevoConfigurationLock)
+            {
+                var brevoApiKey = AppConfiguration.GetSetting("BrevoAPIKey", "BrevoAPIKey");
+                if (string.IsNullOrWhiteSpace(brevoApiKey))
+                {
+                    throw new InvalidOperationException("Brevo API key is not configured.");
+                }
+
+                var configuration = sibClient.Configuration.Default;
+                configuration.AddApiKey("api-key", brevoApiKey);
+                BrevoIdempotencyHeader.Send(configuration.DefaultHeader, idempotencyKey, () =>
+                {
+                    sibAPI.TransactionalEmailsApi apiInstance = new sibAPI.TransactionalEmailsApi();
+
+                    mail.Sender = new sibModel.SendSmtpEmailSender(fromname, fromemail);
+                    if (fromemail.Contains("@romitsagu.com"))
                     {
-                        mail.Headers.Add("Importance", "High");
-                        mail.Headers.Add("X-Priority", "1");
-                    }
-
-                    if (fromname != null && fromemail != null)
-                    {
-                        SendEmailSmtpClient(mail, fromname, fromemail);
-
+                        mail.ReplyTo = new sibModel.SendSmtpEmailReplyTo("noreply@romitsagu.com", "No-Reply");
                     }
                     else
                     {
-                        SendEmailSmtpClient(mail);
+                        mail.ReplyTo = new sibModel.SendSmtpEmailReplyTo(fromemail, fromname);
                     }
 
-                }
-            }
-            catch (Exception e)
-            {
-                await SendAlertEmail(e);
-            }
-        }
-
-        private static void SendEmailSmtpClient(MailMessage mailMessage, string fromname = "Email Service", string fromemail = "server@romitsagu.com")
-        {
-
-            try
-            {
-                EmailServiceContext entity = new EmailServiceContext();
-
-                mailMessage.From = new MailAddress(fromemail, fromname);
-                mailMessage.Sender = new MailAddress(fromemail, fromname);
-
-                // Trust all certificates with logging
-                System.Net.ServicePointManager.ServerCertificateValidationCallback = 
-                    (sender, certificate, chain, sslPolicyErrors) => 
+                    sibModel.CreateSmtpEmail result = apiInstance.SendTransacEmail(mail);
+                    if (string.IsNullOrWhiteSpace(idempotencyKey))
                     {
-                        #if DEBUG
-                        if (sslPolicyErrors != System.Net.Security.SslPolicyErrors.None)
-                        {
-                            Console.WriteLine($"SSL Certificate Warning: {sslPolicyErrors}");
-                            if (certificate != null)
-                                Console.WriteLine($"Certificate Subject: {certificate.Subject}");
-                        }
-                        #endif
-                        return true; // Trust anyway
-                    };
-
-                SmtpClient client = new SmtpClient();
-                client.UseDefaultCredentials = false;
-                client.Credentials = new System.Net.NetworkCredential(fromemail, entity.Credentials.Where(c => c.UserName == fromemail).Select(c => c.Password).FirstOrDefault());
-                client.Port = 587;
-                client.Host = "192.168.15.201";
-                client.DeliveryMethod = SmtpDeliveryMethod.Network;
-                client.EnableSsl = true;
-                client.Timeout = 10000;
-                
-                client.Send(mailMessage);
-            }
-            catch (Exception e)
-            {
-                SendAlertEmail(e);
-            }
-        }
-
-        private static void SendEmailBrevo(sibModel.SendSmtpEmail mail, string fromname = "Email Service", string fromemail = "server@romitsagu.com")
-        {
-            try
-            {
-                var BrevoAPIKey = Environment.GetEnvironmentVariable("BrevoAPIKey");
-                if (String.IsNullOrEmpty(BrevoAPIKey)) {
-                    BrevoAPIKey = ConfigurationManager.AppSettings["BrevoAPIKey"];
-                }
-
-                sibClient.Configuration.Default.AddApiKey("api-key", BrevoAPIKey);
-                sibAPI.TransactionalEmailsApi apiInstance = new sibAPI.TransactionalEmailsApi();
-
-                mail.Sender = new sibModel.SendSmtpEmailSender(fromname, fromemail);
-                if (fromemail.Contains("@romitsagu.com"))
-                {
-                    mail.ReplyTo = new sibModel.SendSmtpEmailReplyTo("noreply@romitsagu.com", "No-Reply");
-                }
-                else
-                {
-                    mail.ReplyTo = new sibModel.SendSmtpEmailReplyTo(fromemail, fromname);
-                }
-
-                sibModel.CreateSmtpEmail result = apiInstance.SendTransacEmail(mail);
-            }
-            catch (Exception e)
-            {
-                SendAlertEmail(e);
+                        logger.LogInformation("Email sent through Brevo without an idempotency key.");
+                    }
+                    else
+                    {
+                        logger.LogInformation(
+                            "Email sent through Brevo with idempotency key {IdempotencyKey}.",
+                            idempotencyKey);
+                    }
+                });
             }
         }
 
@@ -301,23 +275,17 @@ namespace EmailService
 
         private static string GetBody(Exception ex, string application = "Email Service")
         {
-            try
-            {
-                string body;
-                body = "<b>Application: </b>" + application + " <br><br>";
-                body += "<b>Exception:</b> " + ex.Message + " <br><br>";
-                body += "<br><br>";
-                body += "<b>Stack Trace:</b><br>" + ex.StackTrace.Replace(Environment.NewLine, "<br>") + "<br><br>";
-                body += "<br><br>";
+            var body = "<b>Application: </b>" + application + " <br><br>";
+            body += "<b>Exception:</b> " + ex.Message + " <br><br>";
+            body += "<br><br>";
+            body += "<b>Stack Trace:</b><br>" +
+                (ex.StackTrace?.Replace(Environment.NewLine, "<br>") ?? "") +
+                "<br><br>";
+            body += "<br><br>";
 
-                if (ex.InnerException != null)
-                    body += "<b>Inner Exception:</b> " + ex.InnerException.Message + " ";
-                return body;
-            }
-            catch (Exception e)
-            {
-                return "Getting Messages out of Exception Property.";
-            }
+            if (ex.InnerException != null)
+                body += "<b>Inner Exception:</b> " + ex.InnerException.Message + " ";
+            return body;
         }
     }
 
