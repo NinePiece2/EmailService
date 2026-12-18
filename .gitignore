@@ -363,3 +363,4 @@ MigrationBackup/
 FodyWeavers.xsd
 
 /EmailService/App.config
+/EmailService/cacerts
