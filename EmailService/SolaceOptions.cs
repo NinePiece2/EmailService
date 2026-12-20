@@ -25,5 +25,5 @@ internal sealed class SolaceOptions
     };
 
     private static string GetValue(string name) =>
-        AppConfiguration.GetSetting($"Solace:{name}", $"Solace__{name}") ?? "";
+        AppConfiguration.GetSetting($"Solace_{name}", $"Solace:{name}") ?? "";
 }
