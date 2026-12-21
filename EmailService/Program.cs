@@ -199,6 +199,7 @@ namespace EmailService
         }
 
         private static readonly object BrevoConfigurationLock = new();
+        private static readonly AlertEmailDeduplicator AlertEmailCache = new();
 
         private static void SendEmailBrevo(sibModel.SendSmtpEmail mail, string fromname = "Email Service", string fromemail = "server@romitsagu.com", string? idempotencyKey = null)
         {
@@ -241,36 +242,40 @@ namespace EmailService
             }
         }
 
-        private async static Task SendAlertEmail(Exception ex, string application = "Email Service - Errors")
+        private static Task SendAlertEmail(Exception ex, string application = "Email Service - Errors")
         {
             #if DEBUG
             Console.WriteLine(ex.ToString());
             #endif
             #if RELEASE
-            //var message = new MailMessage();
-            //message.To.Add("romit.sagu@hotmail.com");
-            //message.Headers.Add("Importance", "High");
-            //message.Headers.Add("X-Priority", "1");
-            //message.Subject = "Exception in " + application;
-            //message.Body = GetBody(ex, application);
-            //message.IsBodyHtml = true;
-            //SendEmailSmtpClient(message, application);
+            var body = GetBody(ex, application);
+            var cacheKey = body;
+            var cachedAt = DateTimeOffset.UtcNow;
+            if (AlertEmailCache.ShouldSuppress(cacheKey, cachedAt))
+            {
+                logger.LogInformation("Duplicate error alert suppressed for {Application}.", application);
+                return Task.CompletedTask;
+            }
 
-            sibModel.SendSmtpEmail mail = new sibModel.SendSmtpEmail();
-            mail.Subject = "Exception in " + application;
-            mail.HtmlContent = GetBody(ex, application);
+            try
+            {
+                using var message = new MailMessage();
+                message.To.Add("romit@romitsagu.com");
+                message.Headers.Add("Importance", "High");
+                message.Headers.Add("X-Priority", "1");
+                message.Subject = "Exception in " + application;
+                message.Body = body;
+                message.IsBodyHtml = true;
 
-            List<sibModel.SendSmtpEmailTo> recipients = new List<sibModel.SendSmtpEmailTo>();
-            recipients.Add(new sibModel.SendSmtpEmailTo("romit@romitsagu.com"));
-            mail.To = recipients;
-
-            JObject Headers = new JObject();
-            Headers.Add("Importance", "High");
-            Headers.Add("X-Priority", "1");
-            mail.Headers = Headers;
-
-            SendEmailBrevo(mail, application);
+                SendEmailSmtpClient(message, application);
+            }
+            catch
+            {
+                AlertEmailCache.Remove(cacheKey);
+                throw;
+            }
             #endif
+            return Task.CompletedTask;
         }
 
         private static string GetBody(Exception ex, string application = "Email Service")
